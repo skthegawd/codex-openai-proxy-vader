@@ -161,12 +161,27 @@ async fn run_server(port: u16, host: &str, codex_version: Option<String>) -> any
         .layer(axum::middleware::from_fn(cors_middleware))
         .layer(axum::middleware::from_fn(auth_middleware))
         .with_state(state);
+    let app = accept_documented_request_size(app);
 
     let addr = format!("{host}:{port}");
     info!("codex-openai-proxy listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The largest request body the proxy buffers: what the OpenAI API documents as the total
+/// payload of one request (images and vision guide: 512 MB).
+///
+/// Without this, axum's default of 2 MB applied to every route that takes its body whole. A
+/// Responses request carrying three 1920x1080 screenshots is larger than that, and the proxy
+/// answered `413 Failed to buffer the request body: length limit exceeded` for a request the
+/// upstream would have taken (2026-12-22). The proxy has no reason of its own to refuse a body
+/// the API accepts, so the bound is the API's.
+pub const MAX_REQUEST_BODY_BYTES: usize = 512 * 1024 * 1024;
+
+fn accept_documented_request_size(app: axum::Router) -> axum::Router {
+    app.layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
 }
 
 async fn health_handler() -> axum::Json<serde_json::Value> {
@@ -230,4 +245,58 @@ async fn run_auth_status() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod request_size_tests {
+    use super::*;
+
+    /// The status the body was answered with, or None when the server dropped the connection
+    /// part-way through the upload, which is how a refusal by size can also arrive.
+    async fn post_bytes(app: axum::Router, len: usize) -> Option<reqwest::StatusCode> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        reqwest::Client::new()
+            .post(format!("http://{addr}/body"))
+            .body(vec![b'x'; len])
+            .send()
+            .await
+            .ok()
+            .map(|response| response.status())
+    }
+
+    fn takes_its_body_whole() -> axum::Router {
+        axum::Router::new().route(
+            "/body",
+            axum::routing::post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+        )
+    }
+
+    /// Three full-screen screenshots beside a long conversation: about 6 MB.
+    const A_REQUEST_WITH_SCREENS: usize = 6 * 1024 * 1024;
+
+    #[tokio::test]
+    async fn a_request_with_screens_is_buffered() {
+        let app = accept_documented_request_size(takes_its_body_whole());
+        assert_eq!(
+            post_bytes(app, A_REQUEST_WITH_SCREENS).await,
+            Some(reqwest::StatusCode::OK)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_bound_the_same_request_is_refused_by_size() {
+        // The fault this guards: axum's own default, which nobody chose.
+        let answered = post_bytes(takes_its_body_whole(), A_REQUEST_WITH_SCREENS).await;
+        assert!(
+            matches!(
+                answered,
+                None | Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE)
+            ),
+            "expected a refusal by size, got {answered:?}"
+        );
+    }
 }
