@@ -83,9 +83,35 @@ Returns Codex usage metrics parsed from the upstream rate-limit headers/events.
 ### `POST /v1/responses`
 Passthrough to the Codex Responses API. Streams SSE response back verbatim.
 
+With `"stream": false` the upstream stream is collected into one response object.
+Only the object of `response.completed` or `response.incomplete` is returned as an
+answer. `response.failed`, an `error` event, and a stream that is cut are errors
+with the same statuses and error body as the non-streaming column below; a cut
+stream is never returned as a `200` with `status: "in_progress"`.
+
 ### `POST /v1/chat/completions`
 Translates OpenAI chat completions format to Codex Responses API and back.
 Supports both streaming (`"stream": true`) and non-streaming modes.
+
+How an upstream response that does not complete is reported:
+
+| Upstream ends with | Non-streaming | Streaming |
+| --- | --- | --- |
+| `response.completed` | `200`, `finish_reason` `stop` / `tool_calls`, measured `usage` | finish chunk, usage chunk (with `stream_options.include_usage`), `data: [DONE]` |
+| `response.incomplete` | `200`, `finish_reason` `length` (or `content_filter`), measured `usage` | the same, with `length` / `content_filter` |
+| `response.failed` or an `error` event | `502` (`400` or `429` for the codes below), `error.type` `upstream_response_failed`, `error.code` the upstream code | `data: {"error": ...}`, no `[DONE]`, transfer aborted |
+| nothing (the stream is cut) | `502`, `error.type` `upstream_stream_cut` | `data: {"error": ...}`, no `[DONE]`, transfer aborted |
+
+A `502` tells a client it may send the request again. Two kinds of upstream failure
+get another status on a non-streaming reply, so they are not resent blindly:
+
+| Upstream `code` | Status |
+| --- | --- |
+| `context_length_exceeded`, `invalid_prompt` | `400`: the same request fails the same way |
+| `rate_limit_exceeded`, `insufficient_quota` | `429`: as when upstream refuses before the stream starts |
+
+`usage` is only ever what upstream measured. If a response ends without one, the
+`usage` object (or the streamed usage chunk) is left out; it is never filled with zeros.
 
 ### `POST /v1/images/generations` and `POST /v1/images/edits`
 Translates OpenAI-compatible image generation/edit requests to Codex Responses API image-generation tools. The image tool runs under a main model, `gpt-5.4-mini` by default; set `CODEX_IMAGES_MAIN_MODEL` (for example `gpt-5.6-luna`) when your ChatGPT account does not accept the default, which otherwise makes every image request a 400. The proxy sends the same backend family used by Codex (`https://chatgpt.com/backend-api/codex/responses`) and converts `image_generation_call` SSE output into OpenAI image response data.

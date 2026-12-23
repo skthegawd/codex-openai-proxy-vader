@@ -11,6 +11,7 @@ use futures::stream::{self, Stream, StreamExt};
 use serde_json::Value;
 use tracing::{debug, error, info};
 
+use crate::chat::UpstreamFailure;
 use crate::config::AppState;
 use crate::models::{build_auth_headers, copy_codex_passthrough_headers};
 
@@ -330,6 +331,12 @@ fn transform_response_sse_frame(frame: &str, output_items: &mut Vec<Value>) -> S
 /// Collect an SSE stream from upstream into a single JSON response.
 /// This is used when the client requested a non-streaming response but
 /// upstream always streams.
+///
+/// Only the response object of a terminal event (`response.completed` or
+/// `response.incomplete`) is an answer. `response.failed`, an `error` event,
+/// and a stream that ends with no terminal event are answered as an error, as
+/// `/v1/chat/completions` answers them, and never as a 200 carrying an
+/// `in_progress` response.
 async fn collect_sse_to_json(upstream: reqwest::Response, status: StatusCode) -> Response {
     let raw = match upstream.bytes().await {
         Ok(b) => b,
@@ -344,7 +351,7 @@ async fn collect_sse_to_json(upstream: reqwest::Response, status: StatusCode) ->
     };
 
     let text = String::from_utf8_lossy(&raw);
-    let mut last_response: Option<Value> = None;
+    let mut final_response: Option<Value> = None;
     let mut output_items: Vec<Value> = Vec::new();
 
     for line in text.lines() {
@@ -376,13 +383,21 @@ async fn collect_sse_to_json(upstream: reqwest::Response, status: StatusCode) ->
             }
         }
 
-        // Track the latest `response` object from any event that carries it.
-        if let Some(resp) = event.get("response").cloned() {
-            last_response = Some(resp);
+        match event.get("type").and_then(Value::as_str).unwrap_or("") {
+            "response.completed" | "response.incomplete" => {
+                final_response = event.get("response").cloned();
+                break;
+            }
+            event_type @ ("response.failed" | "error") => {
+                let failure = UpstreamFailure::from_event(event_type, &event);
+                error!("{}", failure.message());
+                return failure.into_response();
+            }
+            _ => {}
         }
     }
 
-    match last_response {
+    match final_response {
         Some(mut resp) => {
             let needs_output = resp
                 .get("output")
@@ -407,11 +422,11 @@ async fn collect_sse_to_json(upstream: reqwest::Response, status: StatusCode) ->
                     .into_response(),
             }
         }
-        None => (
-            status,
-            Json(serde_json::json!({"error": {"message": "Upstream did not return a response"}})),
-        )
-            .into_response(),
+        None => {
+            let failure = UpstreamFailure::Cut { detail: None };
+            error!("{}", failure.message());
+            failure.into_response()
+        }
     }
 }
 
@@ -493,6 +508,81 @@ mod tests {
         assert_eq!(parsed["id"], "resp_1");
         assert_eq!(parsed["output"][0]["id"], "msg_1");
         assert_eq!(parsed["output"][0]["content"][0]["text"], "ok");
+    }
+
+    /// The non-streamed `/v1/responses` reply for one upstream SSE body, through
+    /// `stream_response`, the handler's own call.
+    async fn non_streamed_reply(upstream_body: &'static str) -> (StatusCode, Value) {
+        let app = axum::Router::new().route(
+            "/sse",
+            axum::routing::get(move || async move {
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    upstream_body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let upstream = reqwest::get(format!("http://{addr}/sse")).await.unwrap();
+        let response = stream_response(upstream, false).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    async fn non_streamed_cut_stream_is_a_502_not_an_in_progress_200() {
+        let (status, body) = non_streamed_reply(concat!(
+            r#"data: {"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.output_text.delta","delta":"partial ans"}"#,
+            "\n\n",
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["type"], "upstream_stream_cut");
+        assert!(body.get("status").is_none());
+        assert!(body.get("usage").is_none());
+    }
+
+    #[tokio::test]
+    async fn non_streamed_failed_response_is_an_error_with_the_upstream_reason() {
+        let (status, body) = non_streamed_reply(concat!(
+            r#"data: {"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress"}}"#,
+            "\n\n",
+            r#"data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","error":{"code":"server_error","message":"The model overloaded"}}}"#,
+            "\n\n",
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["type"], "upstream_response_failed");
+        assert_eq!(body["error"]["code"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn non_streamed_incomplete_response_is_returned_as_upstream_sent_it() {
+        let (status, body) = non_streamed_reply(concat!(
+            r#"data: {"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"half"}]}}"#,
+            "\n\n",
+            r#"data: {"type":"response.incomplete","response":{"id":"resp_1","object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":120,"output_tokens":8}}}"#,
+            "\n\n",
+        ))
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "incomplete");
+        assert_eq!(body["output"][0]["content"][0]["text"], "half");
+        assert_eq!(body["usage"]["output_tokens"], 8);
     }
 
     #[test]

@@ -16,6 +16,21 @@ and authentication recovery.
   unless the client explicitly requested a non-streaming response.
 - The service remains stateless across requests unless the README and
   architecture docs are updated in the same change.
+- `/v1/chat/completions` answers `200` (or a stream closed by `[DONE]`) only
+  for an upstream response that reached `response.completed` or
+  `response.incomplete`. `response.failed`, an `error` event, and a stream that
+  ends with no terminal event are errors: `502` with an OpenAI-shaped error
+  body, or, once a stream has begun, an error frame with no `[DONE]` and an
+  aborted transfer. Non-streamed `/v1/responses` follows the same rule: only
+  the response object of a terminal event is returned as an answer.
+- `502` is for failures a resend can get past. An in-stream failure upstream
+  names as caused by the request (`context_length_exceeded`, `invalid_prompt`)
+  is a `400`, and a rate or quota refusal (`rate_limit_exceeded`,
+  `insufficient_quota`) is a `429`; the list is in the README.
+- Reported `usage` is what upstream measured. Unknown usage is omitted, never
+  zero: a client that bills by usage reads zero as "this call was free"
+  (2026-12-22: a cut stream answered as `200` with zero tokens stopped one
+  client's background work for days).
 
 ## Verification
 
